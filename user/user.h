@@ -41,3 +41,6 @@ void free(void*);
 int atoi(const char*);
 int memcmp(const void *, const void *, uint);
 void *memcpy(void *, const void *, uint);
+
+// 添加 yield 系统调用声明
+void yield(void);

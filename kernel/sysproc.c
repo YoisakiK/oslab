@@ -19,9 +19,13 @@ uint64 sys_getpid(void) { return myproc()->pid; }
 uint64 sys_fork(void) { return fork(); }
 
 uint64 sys_wait(void) {
-  uint64 p;
-  if (argaddr(0, &p) < 0) return -1;
-  return wait(p);
+  uint64 addr;
+  int flags;
+  
+  // 获取两个参数：status地址和flags
+  if(argaddr(0, &addr) < 0 || argint(1, &flags) < 0)
+    return -1;
+  return wait(addr, flags);
 }
 
 uint64 sys_sbrk(void) {
@@ -80,4 +84,43 @@ uint64 sys_rename(void) {
   memmove(p->name, name, len);
   p->name[len] = '\0';
   return 0;
+}
+
+uint64 sys_yield(void) {
+    struct proc *p = myproc();
+    
+    // 1. 打印上下文保存地址范围（完全匹配图片格式）
+    printf("Save the context of the process to the memory region from address %p to %p\n",
+           (uint64)(void *)&p->context, 
+           (uint64)(void *)&p->context + sizeof(struct context));
+    
+    // 2. 打印当前进程信息（完全匹配图片格式）
+    printf("Current running process pid is %d and user pc is %p\n",
+           p->pid, p->trapframe->epc);
+    
+    // 3. 查找下一个可运行进程
+    struct proc *next = 0;
+    int found = 0;
+    
+    // 环形遍历进程表
+    for(int i = 1; i < NPROC && !found; i++) {
+        int idx = (p - proc + i) % NPROC;
+        next = &proc[idx];
+        
+        acquire(&next->lock);
+        if(next->state == RUNNABLE && next != p) {
+            found = 1;
+        }
+        release(&next->lock);
+    }
+    
+    // 4. 打印下一个进程信息（完全匹配图片格式）
+    if(found) {
+        printf("Next runnable process pid is %d and user pc is %p\n",
+               next->pid, next->trapframe->epc);
+    }
+    
+    // 5. 调用 yield 让出 CPU
+    yield();
+    return 0;
 }

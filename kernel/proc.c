@@ -313,35 +313,46 @@ void exit(int status) {
   end_op();
   p->cwd = 0;
 
-  // we might re-parent a child to init. we can't be precise about
-  // waking up init, since we can't acquire its lock once we've
-  // acquired any other proc lock. so wake up init whether that's
-  // necessary or not. init may miss this wakeup, but that seems
-  // harmless.
+if(p->parent) {
+    char *parent_state;
+    switch(p->parent->state) {
+      case SLEEPING: parent_state = "sleep"; break;
+      case RUNNABLE: parent_state = "run"; break;
+      case RUNNING:  parent_state = "run"; break;
+      default:      parent_state = "unknown"; break;
+    }
+    exit_info("proc %d exit, parent pid %d, name %s, state %s\n",
+             p->pid, p->parent->pid, p->parent->name, parent_state);
+  }
+
+  // 打印子进程信息
+  int child_num = 0;
+  for(struct proc *np = proc; np < &proc[NPROC]; np++) {
+    if(np->parent == p) {
+      char *child_state;
+      switch(np->state) {
+        case SLEEPING: child_state = "sleep"; break;
+        case RUNNABLE: child_state = "run"; break;
+        case RUNNING:  child_state = "run"; break;
+        default:      child_state = "unknown"; break;
+      }
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n",
+               p->pid, child_num++, np->pid, np->name, child_state);
+    }
+  }
+
   acquire(&initproc->lock);
   wakeup1(initproc);
   release(&initproc->lock);
 
-  // grab a copy of p->parent, to ensure that we unlock the same
-  // parent we locked. in case our parent gives us away to init while
-  // we're waiting for the parent lock. we may then race with an
-  // exiting parent, but the result will be a harmless spurious wakeup
-  // to a dead or wrong process; proc structs are never re-allocated
-  // as anything else.
   acquire(&p->lock);
   struct proc *original_parent = p->parent;
   release(&p->lock);
 
-  // we need the parent's lock in order to wake it up from wait().
-  // the parent-then-child rule says we have to lock it first.
   acquire(&original_parent->lock);
-
   acquire(&p->lock);
 
-  // Give any children to init.
   reparent(p);
-
-  // Parent might be sleeping in wait().
   wakeup1(original_parent);
 
   p->xstate = status;
@@ -349,38 +360,30 @@ void exit(int status) {
 
   release(&original_parent->lock);
 
-  // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
 }
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
 
-  // hold p->lock for the whole time to avoid lost
-  // wakeups from a child's exit().
   acquire(&p->lock);
 
-  for (;;) {
-    // Scan through table looking for exited children.
+  for(;;) {
+    // 扫描进程表寻找退出的子进程
     havekids = 0;
-    for (np = proc; np < &proc[NPROC]; np++) {
-      // this code uses np->parent without holding np->lock.
-      // acquiring the lock first would cause a deadlock,
-      // since np might be an ancestor, and we already hold p->lock.
-      if (np->parent == p) {
-        // np->parent can't change between the check and the acquire()
-        // because only the parent changes it, and we're the parent.
+    for(np = proc; np < &proc[NPROC]; np++) {
+      if(np->parent == p) {
         acquire(&np->lock);
         havekids = 1;
-        if (np->state == ZOMBIE) {
-          // Found one.
+        if(np->state == ZOMBIE) {
+          // 找到退出的子进程
           pid = np->pid;
-          if (addr != 0 && copyout(p->pagetable, addr, (char *)&np->xstate, sizeof(np->xstate)) < 0) {
+          if(addr != 0 && copyout(p->pagetable, addr, (char *)&np->xstate, sizeof(np->xstate)) < 0) {
             release(&np->lock);
             release(&p->lock);
             return -1;
@@ -394,17 +397,23 @@ int wait(uint64 addr) {
       }
     }
 
-    // No point waiting if we don't have any children.
-    if (!havekids || p->killed) {
+    // 没有子进程
+    if(!havekids || p->killed) {
       release(&p->lock);
       return -1;
     }
 
-    // Wait for a child to exit.
-    sleep(p, &p->lock);  // DOC: wait-sleep
+    // 非阻塞模式：立即返回-1（匹配测试期望）
+    if(flags & 1) {
+      release(&p->lock);
+      return -1;
+    }
+
+    // 阻塞模式：等待子进程退出
+    sleep(p, &p->lock);
+    // sleep返回后循环继续扫描
   }
 }
-
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
