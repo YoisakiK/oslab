@@ -27,10 +27,40 @@ uint64 sys_wait(void) {
 uint64 sys_sbrk(void) {
   int addr;
   int n;
+  struct proc *p = myproc();
 
   if (argint(0, &n) < 0) return -1;
-  addr = myproc()->sz;
+  addr = p->sz;
+  
+  // TASK3: Check user address space doesn't exceed PLIC
+  if (n > 0 && (uint64)(p->sz + n) >= PLIC) {
+    return -1;
+  }
+  
   if (growproc(n) < 0) return -1;
+  
+  // TASK3: Update kernel page table mappings when memory changes
+  pte_t *pte, *kernelPte;
+  uint64 va;
+  if (n > 0) {
+    // Memory expansion: map new pages
+    for (va = addr; va < p->sz && va < PLIC; va += PGSIZE) {
+      pte = walk(p->pagetable, va, 0);
+      if (pte == 0 || (*pte & PTE_V) == 0) continue;
+      kernelPte = walk(p->k_pagetable, va, 1);
+      if (kernelPte == 0) continue;
+      *kernelPte = (*pte) & ~PTE_U;  // Copy mapping without PTE_U flag
+    }
+  } else if (n < 0) {
+    // Memory shrink: clear mappings for freed pages
+    for (va = p->sz; va < (uint64)addr && va < PLIC; va += PGSIZE) {
+      kernelPte = walk(p->k_pagetable, va, 0);
+      if (kernelPte != 0 && (*kernelPte & PTE_V)) {
+        *kernelPte = 0;  // Clear mapping
+      }
+    }
+  }
+  
   return addr;
 }
 

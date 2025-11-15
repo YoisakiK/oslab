@@ -37,6 +37,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;  // Save physical address for later mapping
   }
   kvminithart();
 }
@@ -103,6 +104,21 @@ found:
     return 0;
   }
 
+  // Create kernel page table for this process
+  p->k_pagetable = proc_kpagetable();
+  if (p->k_pagetable == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // Map the kernel stack into the process's kernel page table
+  if (mappages(p->k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W) != 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
   if (p->pagetable == 0) {
@@ -128,6 +144,20 @@ static void freeproc(struct proc *p) {
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  // TASK3: Clear user address mappings in kernel page table before freeing
+  if (p->k_pagetable) {
+    // Clear user space mappings (0x0 to PLIC) - clear Level 0 entries
+    pte_t *kernelPte;
+    uint64 va;
+    for (va = 0; va < p->sz && va < PLIC; va += PGSIZE) {
+      kernelPte = walk(p->k_pagetable, va, 0);
+      if (kernelPte != 0 && (*kernelPte & PTE_V)) {
+        *kernelPte = 0;  // Clear user space mappings
+      }
+    }
+    free_kpagetable(p->k_pagetable);
+  }
+  p->k_pagetable = 0;
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -184,6 +214,9 @@ uchar initcode[] = {0x17, 0x05, 0x00, 0x00, 0x13, 0x05, 0x45, 0x02, 0x97, 0x05, 
 // Set up first user process.
 void userinit(void) {
   struct proc *p;
+  // TASK3: Add variables for mapping user pages to kernel page table
+  pte_t *pte, *kernelPte;
+  uint64 va;
 
   p = allocproc();
   initproc = p;
@@ -192,6 +225,15 @@ void userinit(void) {
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+
+  // TASK3: Map user pages to kernel page table (remove PTE_U flag)
+  for (va = 0; va < p->sz && va < PLIC; va += PGSIZE) {
+    pte = walk(p->pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0) continue;
+    kernelPte = walk(p->k_pagetable, va, 1);
+    if (kernelPte == 0) continue;
+    *kernelPte = (*pte) & ~PTE_U;  // Copy mapping without PTE_U flag
+  }
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -242,6 +284,17 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+
+  // TASK3: Map child's user pages to its kernel page table (remove PTE_U flag)
+  pte_t *pte, *kernelPte;
+  uint64 va;
+  for (va = 0; va < np->sz && va < PLIC; va += PGSIZE) {
+    pte = walk(np->pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0) continue;
+    kernelPte = walk(np->k_pagetable, va, 1);
+    if (kernelPte == 0) continue;
+    *kernelPte = (*pte) & ~PTE_U;  // Copy mapping without PTE_U flag
+  }
 
   np->parent = p;
 
@@ -430,10 +483,17 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        
+        // Switch to the process's kernel page table
+        w_satp(MAKE_SATP(p->k_pagetable));
+        sfence_vma();
+        
         swtch(&c->context, &p->context);
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
+        // Switch back to the global kernel page table
+        kvminithart();
         c->proc = 0;
 
         found = 1;
@@ -442,11 +502,16 @@ void scheduler(void) {
     }
 #if !defined(LAB_FS)
     if (found == 0) {
+      // No process to run, ensure we're using global kernel page table
+      kvminithart();
       intr_on();
       asm volatile("wfi");
     }
 #else
-    ;
+    // No process to run, ensure we're using global kernel page table
+    if (found == 0) {
+      kvminithart();
+    }
 #endif
   }
 }

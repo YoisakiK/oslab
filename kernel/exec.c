@@ -89,6 +89,12 @@ int exec(char *path, char **argv) {
     if (*s == '/') last = s + 1;
   safestrcpy(p->name, last, sizeof(p->name));
 
+  // TASK3: Check user address space doesn't exceed PLIC
+  if (sz >= PLIC) {
+    proc_freepagetable(pagetable, sz);
+    goto bad;
+  }
+
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
@@ -97,6 +103,31 @@ int exec(char *path, char **argv) {
   p->trapframe->sp = sp;          // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
+  // TASK3: Clear old user mappings and map new user pages to kernel page table
+  // Clear old user address mappings in kernel page table (clear Level 0 entries)
+  uint64 va;
+  pte_t *kernelPte;
+  for (va = 0; va < oldsz && va < PLIC; va += PGSIZE) {
+    kernelPte = walk(p->k_pagetable, va, 0);
+    if (kernelPte != 0 && (*kernelPte & PTE_V)) {
+      *kernelPte = 0;  // Clear old user space mappings
+    }
+  }
+  
+  // Map new user pages to kernel page table (remove PTE_U flag)
+  pte_t *pte;
+  for (va = 0; va < p->sz && va < PLIC; va += PGSIZE) {
+    pte = walk(p->pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0) continue;
+    kernelPte = walk(p->k_pagetable, va, 1);
+    if (kernelPte == 0) continue;
+    *kernelPte = (*pte) & ~PTE_U;  // Copy mapping without PTE_U flag
+  }
+
+  //增加对vmprint的调用
+  if(p->pid == 1){
+    vmprint(p->pagetable);
+  }
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:

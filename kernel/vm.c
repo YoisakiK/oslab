@@ -104,6 +104,57 @@ void kvmmap(uint64 va, uint64 pa, uint64 sz, int perm) {
   if (mappages(kernel_pagetable, va, sz, pa, perm) != 0) panic("kvmmap");
 }
 
+// Create a kernel page table for a process.
+// Similar to kvminit() but does not map CLINT.
+pagetable_t proc_kpagetable(void) {
+  pagetable_t kpagetable;
+  
+  kpagetable = (pagetable_t)kalloc();
+  if (kpagetable == 0) return 0;
+  memset(kpagetable, 0, PGSIZE);
+  
+  // uart registers
+  if (mappages(kpagetable, UART0, PGSIZE, UART0, PTE_R | PTE_W) != 0) {
+    kfree((void *)kpagetable);
+    return 0;
+  }
+  
+  // virtio mmio disk interface
+  if (mappages(kpagetable, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W) != 0) {
+    kfree((void *)kpagetable);
+    return 0;
+  }
+  
+  // Do not map CLINT to avoid address overlap in task 3
+  
+  // PLIC
+  if (mappages(kpagetable, PLIC, 0x400000, PLIC, PTE_R | PTE_W) != 0) {
+    kfree((void *)kpagetable);
+    return 0;
+  }
+  
+  // map kernel text executable and read-only.
+  if (mappages(kpagetable, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X) != 0) {
+    kfree((void *)kpagetable);
+    return 0;
+  }
+  
+  // map kernel data and the physical RAM we'll make use of.
+  if (mappages(kpagetable, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W) != 0) {
+    kfree((void *)kpagetable);
+    return 0;
+  }
+  
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  if (mappages(kpagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X) != 0) {
+    kfree((void *)kpagetable);
+    return 0;
+  }
+  
+  return kpagetable;
+}
+
 // translate a kernel virtual address to
 // a physical address. only needed for
 // addresses on the stack.
@@ -243,6 +294,26 @@ void freewalk(pagetable_t pagetable) {
   kfree((void *)pagetable);
 }
 
+// Free a kernel page table.
+// Only free the page table pages, not the physical pages they point to.
+// This is because kernel pages are shared across all processes.
+void free_kpagetable(pagetable_t kpagetable) {
+  // Clear all PTEs first, then free the page table structure
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = kpagetable[i];
+    if ((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      free_kpagetable((pagetable_t)child);
+      kpagetable[i] = 0;
+    } else if (pte & PTE_V) {
+      // Leaf PTE: just clear it, don't free the physical page
+      kpagetable[i] = 0;
+    }
+  }
+  kfree((void *)kpagetable);
+}
+
 // Free user memory pages,
 // then free page-table pages.
 void uvmfree(pagetable_t pagetable, uint64 sz) {
@@ -315,61 +386,36 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy from user to kernel.
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
+// TASK3: Replace with copyin_new
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  // TASK3: Enable supervisor user memory access
+  uint64 old_sstatus = r_sstatus();
+  w_sstatus(old_sstatus | SSTATUS_SUM);
+  
+  int ret = copyin_new(pagetable, dst, srcva, len);
+  
+  // TASK3: Restore sstatus
+  w_sstatus(old_sstatus);
+  
+  return ret;
 }
 
 // Copy a null-terminated string from user to kernel.
 // Copy bytes to dst from virtual address srcva in a given page table,
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
+// TASK3: Replace with copyinstr_new
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  // TASK3: Enable supervisor user memory access
+  uint64 old_sstatus = r_sstatus();
+  w_sstatus(old_sstatus | SSTATUS_SUM);
+  
+  int ret = copyinstr_new(pagetable, dst, srcva, max);
+  
+  // TASK3: Restore sstatus
+  w_sstatus(old_sstatus);
+  
+  return ret;
 }
 
 // check if use global kpgtbl or not
@@ -378,4 +424,49 @@ int test_pagetable() {
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
+}
+
+// vm.c中定义 pagetables
+static void print_flags(pte_t pte) {
+  char flags[5] = "----";
+  if (pte & PTE_R) flags[0] = 'r';
+  if (pte & PTE_W) flags[1] = 'w';
+  if (pte & PTE_X) flags[2] = 'x';
+  if (pte & PTE_U) flags[3] = 'u';
+  printf("%s", flags);
+}
+
+static void traversal_pt(pagetable_t pagetable, int level, int idx0, int idx1) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    if(pte & PTE_V){
+      uint64 child = PTE2PA(pte);
+      if (level == 0) {
+        printf("||idx: %d: pa: %p, flags: ", i, child);
+        print_flags(pte);
+        printf("\n");
+        if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+          traversal_pt((pagetable_t)child, level + 1, i, 0);
+        }
+      } else if (level == 1) {
+        printf("||   ||idx: %d: pa: %p, flags: ", i, child);
+        print_flags(pte);
+        printf("\n");
+        if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+          traversal_pt((pagetable_t)child, level + 1, idx0, i);
+        }
+      } else {
+        uint64 va = ((uint64)idx0 << 30) | ((uint64)idx1 << 21) | ((uint64)i << 12);
+        printf("||   ||   ||idx: %d: va: %p -> pa: %p, flags: ", i, va, child);
+        print_flags(pte);
+        printf("\n");
+      }
+    }
+  }
+}
+
+void 
+vmprint(pagetable_t pagetable) {
+  printf("page table %p\n", pagetable);
+  traversal_pt(pagetable, 0, 0, 0);
 }
